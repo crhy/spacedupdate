@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Authenticate once at the first privileged action and keep that credential for
+  the whole app run: later refresh/install/system-update calls reuse the cached
+  session through sudo -n instead of opening another polkit dialog, and closing
+  the window stops the keep-alive so the hold never outlives the app.
+
 ## 0.2.0 - 2026-09-07
 
 - Refresh APT before checks and report failed sources, including partial

@@ -228,6 +228,64 @@ class UpdateCancelled(RuntimeError):
     pass
 
 
+# A single privilege session for the whole app lifetime (issue #19). The first
+# privileged action authenticates once; every later action reuses the cached
+# credential through sudo -n and never opens another polkit dialog.
+AUTH_SESSION = {"authorised": False, "closing": False, "keepalive": None}
+
+
+def stop_privileged_keepalive():
+    process = AUTH_SESSION["keepalive"]
+    AUTH_SESSION["keepalive"] = None
+    AUTH_SESSION["authorised"] = False
+    if process is not None:
+        process.terminate()
+
+
+def _start_privileged_keepalive():
+    # Renew the cached sudo timestamp while this process lives, bounded to a
+    # day and to our own lifetime so credentials never outlive the app.
+    script = (
+        'end=$(( $(date +%s) + 86400 )); '
+        f'while kill -0 {os.getpid()} 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; '
+        'do sudo -n true; sleep 60; done'
+    )
+    try:
+        AUTH_SESSION["keepalive"] = subprocess.Popen(
+            host(["sh", "-c", script]),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError:
+        AUTH_SESSION["keepalive"] = None
+
+
+def _authorize_once():
+    # Exactly one authentication prompt for the whole run. A refusal or a
+    # cancelled dialog surfaces as the existing not-authorised outcome; later
+    # actions never re-prompt.
+    if AUTH_SESSION["closing"]:
+        raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
+    try:
+        run_capture(["pkexec", HELPER, "auth"], timeout=120)
+    except RuntimeError as error:
+        text = str(error)
+        if "status 126" in text or "cancel" in text.casefold():
+            raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
+        raise
+    AUTH_SESSION["authorised"] = True
+    _start_privileged_keepalive()
+
+
+def privileged(command, invoker):
+    # Route every privileged operation through the one privilege session:
+    # authenticate once on the first call, then sudo -n for the rest of the run.
+    if not AUTH_SESSION["authorised"]:
+        _authorize_once()
+    return invoker(["sudo", "-n", "--", HELPER] + list(command))
+
+
 def check_status(status):
     if status == 126:
         raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
@@ -548,7 +606,7 @@ class App(Gtk.Window):
         self.os_tab = OsUpdateTab(self)
         self.tabs.add_titled(self.os_tab, "os", "OS Release")
 
-        self.connect("destroy", Gtk.main_quit)
+        self.connect("destroy", self._on_destroy)
         self.connect("delete-event", self._on_close)
 
     def _build_updates_page(self):
@@ -744,7 +802,17 @@ class App(Gtk.Window):
             self.os_tab.message.set_text(
                 "Wait for the update operation to finish before closing Spaced Update."
             )
+        else:
+            # The privilege session ends with the window: stop renewing the
+            # cached credential before the app quits.
+            AUTH_SESSION["closing"] = True
+            stop_privileged_keepalive()
         return self._busy
+
+    def _on_destroy(self, *_):
+        AUTH_SESSION["closing"] = True
+        stop_privileged_keepalive()
+        Gtk.main_quit()
 
     def do_check(self, *_):
         if self._busy:
@@ -784,7 +852,8 @@ class App(Gtk.Window):
         try:
             # A successful check must use freshly fetched indexes; an offline
             # APT update must not fall back to stale lists and claim success.
-            run_capture(["pkexec", HELPER, "apt-refresh"], timeout=300)
+            # The session authenticates once here; later actions reuse it.
+            privileged(["apt-refresh"], lambda command: run_capture(command, timeout=300))
             apt = enumerate_apt()
             apt_checked = True
         except Exception as error:
@@ -934,16 +1003,14 @@ class App(Gtk.Window):
                         self.logline,
                         f"Installing {len(values)} selected system package(s)",
                     )
-                    status = self.run_cmd(
-                        [
-                            "pkexec",
-                            HELPER,
-                            "apt-install",
-                        ]
-                        + values,
-                        self.logline,
-                        self.setstep,
-                        (start, end),
+                    status = privileged(
+                        ["apt-install"] + values,
+                        lambda command: self.run_cmd(
+                            command,
+                            self.logline,
+                            self.setstep,
+                            (start, end),
+                        ),
                     )
                 elif kind == "user":
                     GLib.idle_add(
@@ -953,17 +1020,14 @@ class App(Gtk.Window):
                     if not status:
                         GLib.idle_add(self.setstep, end, "Flatpak applications updated")
                 else:
-                    status = self.run_cmd(
-                        [
-                            "pkexec",
-                            HELPER,
-                            "flatpak-update",
-                            flatpak_scope(kind),
-                        ]
-                        + values,
-                        self.logline,
-                        self.setstep,
-                        (start, end),
+                    status = privileged(
+                        ["flatpak-update", flatpak_scope(kind)] + values,
+                        lambda command: self.run_cmd(
+                            command,
+                            self.logline,
+                            self.setstep,
+                            (start, end),
+                        ),
                     )
                 check_status(status)
 
@@ -1045,11 +1109,14 @@ class App(Gtk.Window):
         tab = self.os_tab
         try:
             self._update_warnings = []
-            status = self.run_cmd(
-                ["pkexec", HELPER],
-                tab.logline,
-                tab.setstep,
-                (0, 85),
+            status = privileged(
+                [],
+                lambda command: self.run_cmd(
+                    command,
+                    tab.logline,
+                    tab.setstep,
+                    (0, 85),
+                ),
             )
             check_status(status)
             if flatpak_available():

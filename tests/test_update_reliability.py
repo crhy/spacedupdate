@@ -85,6 +85,22 @@ class DiscoveryTests(unittest.TestCase):
 
 
 class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        # Issue #19 makes privilege a per-run session; give every worker test
+        # a fresh session so they never share an authentication or its
+        # keep-alive process, and keep the session probe off the host.
+        MODULE.AUTH_SESSION['authorised'] = False
+        MODULE.AUTH_SESSION['closing'] = False
+        MODULE.AUTH_SESSION['keepalive'] = None
+        patcher = mock.patch.object(MODULE.subprocess, 'Popen')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        MODULE.stop_privileged_keepalive()
+        MODULE.AUTH_SESSION['authorised'] = False
+        MODULE.AUTH_SESSION['closing'] = False
+
     def app(self):
         return SimpleNamespace(os_tab=mock.Mock(), run_cmd=mock.Mock(return_value=0),
                                _set_busy=mock.Mock())
@@ -92,11 +108,14 @@ class WorkerTests(unittest.TestCase):
     def test_full_update_always_runs_user_flatpaks_after_privileged_helper(self):
         app = self.app()
         with mock.patch.object(MODULE.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
+             mock.patch.object(MODULE, 'run_capture', return_value=''), \
              mock.patch.object(MODULE, 'flatpak_available', return_value=True), \
              mock.patch.object(MODULE, 'enumerate_apt', return_value=[]), \
              mock.patch.object(MODULE, 'read_installed_version', return_value='9.26'):
             MODULE.App._os_update_worker(app)
-        self.assertEqual(app.run_cmd.call_args_list[0].args[0], ['pkexec', MODULE.HELPER])
+        # Issue #19: one auth probe up front, then the cached sudo session.
+        self.assertEqual(app.run_cmd.call_args_list[0].args[0],
+                         ['sudo', '-n', '--', MODULE.HELPER])
         self.assertEqual(app.run_cmd.call_args_list[1].args[0],
                          ['flatpak', 'update', '--noninteractive', '-y', '--user'])
         app.os_tab.finish_update.assert_called_once_with('9.26', [])
@@ -106,6 +125,7 @@ class WorkerTests(unittest.TestCase):
         app = self.app()
         app.run_cmd.side_effect = [0, 1]
         with mock.patch.object(MODULE.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
+             mock.patch.object(MODULE, 'run_capture', return_value=''), \
              mock.patch.object(MODULE, 'flatpak_available', return_value=True):
             MODULE.App._os_update_worker(app)
         app.os_tab.finish_update.assert_not_called()
@@ -115,7 +135,8 @@ class WorkerTests(unittest.TestCase):
     def test_failed_helper_stops_before_user_updates_and_allows_retry(self):
         app = self.app()
         app.run_cmd.return_value = 75
-        with mock.patch.object(MODULE.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)):
+        with mock.patch.object(MODULE.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
+             mock.patch.object(MODULE, 'run_capture', return_value=''):
             MODULE.App._os_update_worker(app)
         self.assertEqual(app.run_cmd.call_count, 1)
         app.os_tab.finish_update.assert_not_called()
@@ -129,7 +150,9 @@ class WorkerTests(unittest.TestCase):
              mock.patch.object(MODULE, 'enumerate_apt') as apt, \
              mock.patch.object(MODULE, 'enumerate_flatpak', return_value=packages):
             MODULE.App._check_worker(app)
-        self.assertEqual(run.call_args.args[0], ['pkexec', MODULE.HELPER, 'apt-refresh'])
+        # Issue #19: the check authenticates through the one-shot session
+        # probe; a failed probe keeps the old "offline" reporting path.
+        self.assertEqual(run.call_args.args[0], ['pkexec', MODULE.HELPER, 'auth'])
         apt.assert_not_called()
         self.assertEqual(app._check_done.call_args.args[:2], ([], packages))
         self.assertIn('offline', app._check_done.call_args.args[2])
@@ -235,6 +258,7 @@ class WorkerTests(unittest.TestCase):
     def test_deferred_packages_are_reported(self):
         app = self.app()
         with mock.patch.object(MODULE.GLib, 'idle_add', side_effect=lambda f, *args: f(*args)), \
+             mock.patch.object(MODULE, 'run_capture', return_value=''), \
              mock.patch.object(MODULE, 'flatpak_available', return_value=False), \
              mock.patch.object(MODULE, 'enumerate_apt', return_value=[{'name': 'held'}]), \
              mock.patch.object(MODULE, 'read_installed_version', return_value='9.26'):
