@@ -14,6 +14,10 @@
 
 ### Fixed
 
+- Authenticate once at the first privileged action and keep that credential for
+  the whole app run: later refresh/install/system-update calls reuse the cached
+  session through sudo -n instead of opening another polkit dialog, and closing
+  the window stops the keep-alive so the hold never outlives the app.
 - A Flatpak application installed from one remote is now offered when another
   remote of the same installation carries a newer version, so apps installed
   from a per-app remote such as `spacedbazaar-origin` no longer report themselves
