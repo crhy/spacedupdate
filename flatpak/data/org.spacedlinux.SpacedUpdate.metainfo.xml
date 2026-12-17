@@ -28,6 +28,9 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.3" date="2026-12-16">
+      <description><p>The window never grows past the monitor workarea: its size limits are derived from the workarea and the content scrolls while the action buttons stay pinned and visible, so no button is hidden behind the panel on small or scaled screens.</p></description>
+    </release>
     <release version="0.2.2" date="2026-09-10">
       <description><p>Reports what the reachable sources found instead of claiming the whole check failed when a single Flatpak remote cannot be reached, while still refusing to call a machine up to date when nothing could be checked at all.</p></description>
     </release>
