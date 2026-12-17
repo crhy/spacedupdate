@@ -3,3 +3,4 @@ flatpak/themes/
 __pycache__/
 *.pyc
 *.flatpak
+.serena/
