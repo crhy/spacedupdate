@@ -176,6 +176,81 @@ def version_key(version):
     return (year, month, *patch)
 
 
+def inline_markup(text):
+    # Escape first so user text can never open Pango tags, then re-open
+    # only the inline shapes the release notes use. Link addresses stay
+    # plain text in brackets because a Label has no clickable links.
+    escaped = GLib.markup_escape_text(text)
+    escaped = re.sub(r"\[([^\]]+)\]\(([^)\s]*)\)", r"\1 [\2]", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    escaped = re.sub(r"`([^`]*)`", r"<tt>\1</tt>", escaped)
+    return escaped
+
+
+def render_notes_line(line):
+    text = line.strip()
+    if not text:
+        return ""
+    heading = re.match(r"(#{1,6})\s+(.*)", text)
+    if heading:
+        size = "x-large" if len(heading.group(1)) <= 2 else "large"
+        return (
+            f'<span size="{size}" weight="bold">'
+            + inline_markup(heading.group(2))
+            + "</span>"
+        )
+    if text.startswith("- "):
+        # A real bullet followed by a fixed-width space: the text hangs
+        # one space in from the bullet that sticks out beside it.
+        return "\u2022\u2007" + inline_markup(text[2:])
+    return inline_markup(text)
+
+
+def notes_to_markup(markdown):
+    # Release bodies are GitHub markdown and a Gtk.Label only speaks Pango.
+    # Malformed markdown must never leave the dialog empty: a Label shows
+    # nothing at all for markup Pango rejects (for example bold and code
+    # spans that overlap), so check it and fall back to escaped plain text.
+    try:
+        markup = "\n".join(render_notes_line(line) for line in markdown.splitlines())
+        Pango.parse_markup(markup, -1, "\0")
+        return markup
+    except Exception:
+        return GLib.markup_escape_text(markdown)
+
+
+def changelog_section(version):
+    # Fallback notes source: the repository changelog sits next to the
+    # program's own source when run from the repository, but an installed
+    # copy under /usr/lib has none, and the caller then reports that no
+    # notes were published.
+    try:
+        with open(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                "CHANGELOG.md",
+            ),
+            encoding="utf-8",
+        ) as source:
+            text = source.read()
+    except OSError:
+        return None
+    wanted = (version or "").lstrip("vV")
+    if not wanted:
+        return None
+    section = []
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if inside:
+                break
+            inside = line[3:].split(" - ")[0].strip().lstrip("vV") == wanted
+            continue
+        if inside:
+            section.append(line)
+    return "\n".join(section).strip() or None
+
+
 def read_installed_version():
     # Inside a Flatpak the sandbox sees the runtime's /etc/os-release, so read
     # the host release marker instead.
@@ -1138,6 +1213,7 @@ class OsUpdateTab(Gtk.Box):
         self.app = app
         self.installed = read_installed_version()
         self.latest_release = None
+        self.release_notes = None
         # Issue #494: same as the updates page — the status, version and log
         # content scrolls while the action row below stays visible.
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1196,8 +1272,13 @@ class OsUpdateTab(Gtk.Box):
         )
         self.updatebtn.set_sensitive(True)
         self.updatebtn.connect("clicked", self.app.do_os_update)
+        self.notesbtn = add_style(Gtk.Button(label="What's new"), "spaced-action")
+        self.notesbtn.hide()
+        self.notesbtn.set_no_show_all(True)
+        self.notesbtn.connect("clicked", self.show_release_notes)
         actions.pack_end(self.updatebtn, False, False, 0)
         actions.pack_end(self.checkbtn, False, False, 0)
+        actions.pack_end(self.notesbtn, False, False, 0)
         self.pack_end(actions, False, False, 0)
 
     def set_message(self, icon, title, detail):
@@ -1280,11 +1361,14 @@ class OsUpdateTab(Gtk.Box):
                 release = json.load(response)
             if release.get("draft") or not release.get("tag_name"):
                 raise RuntimeError("No published release was returned.")
-            GLib.idle_add(self._check_done, release["tag_name"], None)
+            GLib.idle_add(
+                self._check_done, release["tag_name"], None,
+                release.get("body") or None,
+            )
         except Exception as error:
             GLib.idle_add(self._check_done, None, error)
 
-    def _check_done(self, latest, error):
+    def _check_done(self, latest, error, notes=None):
         self.checkbtn.set_sensitive(not self.app._busy)
         # A release-feed request may finish after the user starts an upgrade.
         # Keep its informational result without replacing live update status.
@@ -1292,6 +1376,8 @@ class OsUpdateTab(Gtk.Box):
             if latest:
                 self.latest.set_text(latest)
                 self.latest_release = latest
+                self.release_notes = notes
+                self.offer_notes_button(latest)
             elif error:
                 self.logline(f"Release feed: {error}")
             return
@@ -1307,6 +1393,8 @@ class OsUpdateTab(Gtk.Box):
 
         self.latest.set_text(latest)
         self.latest_release = latest
+        self.release_notes = notes
+        self.offer_notes_button(latest)
         if self.installed and version_key(latest) > version_key(self.installed):
             self.set_message(
                 "software-update-available-symbolic",
@@ -1330,9 +1418,56 @@ class OsUpdateTab(Gtk.Box):
             )
             self.updatebtn.set_sensitive(not self.app._busy)
 
+    def offer_notes_button(self, version):
+        self.notesbtn.set_label(f"What's new in {version}")
+        self.notesbtn.show()
+
+    def show_release_notes(self, *_):
+        # show_all: the dialog is built after the main window was shown, so
+        # show() alone maps an empty window (issue #295).
+        if self.latest_release:
+            self.build_notes_dialog().show_all()
+
+    def build_notes_dialog(self):
+        # The notes come from the release body the check already downloaded;
+        # an empty body falls back to the repository changelog section, and
+        # a changelog the program cannot read leaves the caller with nothing
+        # to show but the honest notice.
+        version = self.latest_release
+        notes = (
+            self.release_notes
+            or changelog_section(version)
+            or "No notes were published for this release."
+        )
+        dialog = Gtk.Window(transient_for=self.app)
+        dialog.set_title(f"What's new in {version}")
+        dialog.set_default_size(640, 520)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        dialog.add(box)
+        box.pack_start(
+            make_label(f"What's new in {version}", "spaced-title"), False, False, 0
+        )
+        label = make_label("", wrap=True)
+        label.set_selectable(True)
+        label.set_markup(notes_to_markup(notes))
+        box.pack_start(make_scroller(label), True, True, 0)
+        close = Gtk.Button(label="Close")
+        close.connect("clicked", lambda *_: dialog.destroy())
+        box.pack_start(close, False, False, 0)
+        # GTK3 selects the whole text of a selectable GtkLabel once it receives
+        # the window's initial focus, so "What's new" opened fully highlighted
+        # (crhy/spacedupdate#20). Start on the Close button instead; the notes
+        # stay selectable so they remain copyable.
+        dialog.set_focus(close)
+        return dialog
+
 
 if __name__ == "__main__":
     application = App()
     application.show_all()
     application.os_tab.progress.hide()
+    # pack_end() makes the optional release-notes button the first focusable
+    # action in GTK's traversal order. Put initial keyboard focus on the
+    # useful release check instead of painting "What's new" as selected.
+    application.os_tab.checkbtn.grab_focus()
     Gtk.main()
