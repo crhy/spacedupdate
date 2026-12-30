@@ -67,9 +67,9 @@ print('focus_is_close=%s selectable=%s has_text=%s selections=%d'
 
 
 @unittest.skipIf(shutil.which('xvfb-run') is None, 'needs xvfb-run')
-@unittest.skipIf(not APP.is_file(), 'needs spaced-update.py')
 class ReleaseNotesUnselectedTests(unittest.TestCase):
     def test_notes_window_opens_unselected_with_focus_on_close(self):
+        self.assertTrue(APP.is_file(), 'missing app file: %s' % APP)
         workdir = Path(tempfile.mkdtemp(prefix='notes-focus-'))
         self.addCleanup(shutil.rmtree, workdir, True)
         script = workdir / 'check_notes_focus.py'
