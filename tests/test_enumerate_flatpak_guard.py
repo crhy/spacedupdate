@@ -1,11 +1,14 @@
 #!/usr/bin/python3
-"""Guards for enumerate_flatpak (src/spaced-update.py:282) and flatpak_scope.
+"""Guards for enumerate_flatpak (src/spaced-update.py:405) and flatpak_scope.
 
 The shipped Flatpak reader documents that "individual unreachable remotes are
 reported through warnings rather than aborting" and that ``stats`` lets the
 caller tell "nothing to update" from "nothing could be checked". Nothing in
 the suite asserted any of that (tests/test_spaced_update.py:137-140 only
 checks the empty-when-unavailable path), so these cases pin the contract.
+Updates are offered by comparing the installed version with every enabled
+remote's version for the same application and branch, so the fixtures answer
+the version columns enumerate_flatpak now reads.
 """
 import importlib.util
 from pathlib import Path
@@ -23,16 +26,21 @@ SPEC.loader.exec_module(MODULE)
 class FakeCapture:
     """Stand-in for run_capture feeding canned tab-separated flatpak output.
 
-    ``remotes`` maps a scope flag ("--system", "--installation=x") to the text
-    ``flatpak remotes`` would print; ``updates`` maps (scope_flag, remote) to
-    the text ``flatpak remote-ls`` would print, or to an exception to raise;
+    ``installed`` is the display listing (application, installation, ref,
+    name); ``installs`` maps a scope flag to the ``application, branch,
+    version`` rows ``flatpak list --all <scope>`` prints; ``remotes`` maps a
+    scope flag to the text ``flatpak remotes`` would print; ``updates`` maps
+    (scope_flag, remote) to the ``application, branch, version`` rows
+    ``flatpak remote-ls`` would print, or to an exception to raise;
     ``remote_errors`` maps a scope flag to an exception to raise for the
     ``flatpak remotes`` step. Every remote-ls attempt is recorded in
     ``attempts`` so tests can prove a disabled remote is never queried.
     """
 
-    def __init__(self, *, installed, remotes=None, updates=None, remote_errors=None):
+    def __init__(self, *, installed, installs=None, remotes=None, updates=None,
+                 remote_errors=None):
         self.installed = installed
+        self.installs = installs or {}
         self.remotes = remotes or {}
         self.updates = updates or {}
         self.remote_errors = remote_errors or {}
@@ -42,7 +50,9 @@ class FakeCapture:
     def __call__(self, command, timeout=60):
         sub = command[1]
         if sub == "list":
-            return self.installed
+            if "--columns=application,installation,ref,name" in command:
+                return self.installed
+            return self.installs[command[3]]
         if sub == "remotes":
             scope_flag = command[2]
             self.remote_calls.append(scope_flag)
@@ -50,7 +60,7 @@ class FakeCapture:
                 raise self.remote_errors[scope_flag]
             return self.remotes[scope_flag]
         if sub == "remote-ls":
-            scope_flag, remote = command[4], command[5]
+            remote, scope_flag = command[2], command[3]
             self.attempts.append((scope_flag, remote))
             value = self.updates[(scope_flag, remote)]
             if isinstance(value, BaseException):
@@ -89,20 +99,22 @@ class EnumerateFlatpakGuardTests(unittest.TestCase):
 
 class DisabledRemoteTests(EnumerateFlatpakGuardTests):
     # One scope, one enabled remote ("flathub") and one disabled remote
-    # ("old"). Both remotes WOULD report an update if queried, so the
+    # ("old"). Both remotes WOULD offer a newer version if queried, so the
     # disabled-token filter is the only difference between the two results.
     INSTALLED = (
         "org.gnome.Foobar\tsystem\tapp/org.gnome.Foobar/x86_64/stable\tFoobar\n"
         "com.example.Disabled\tsystem\tapp/com.example.Disabled/x86_64/stable\tDisabled\n"
     )
+    INSTALLS = {"--system": "org.gnome.Foobar\tstable\t1\ncom.example.Disabled\tstable\t1\n"}
     UPDATES = {
-        ("--system", "flathub"): "app/org.gnome.Foobar/x86_64/stable\n",
-        ("--system", "old"): "app/com.example.Disabled/x86_64/stable\n",
+        ("--system", "flathub"): "org.gnome.Foobar\tstable\t2\n",
+        ("--system", "old"): "com.example.Disabled\tstable\t2\n",
     }
 
     def capture(self, old_options):
         return FakeCapture(
             installed=self.INSTALLED,
+            installs=dict(self.INSTALLS),
             remotes={
                 "--system": f"flathub\tgs,bo\nold\t{old_options}\n",
             },
@@ -143,15 +155,17 @@ class RemoteFailureTests(EnumerateFlatpakGuardTests):
         "org.User.App\tuser\tapp/org.User.App/x86_64/stable\tUser App\n"
         "org.User.Early\tuser\tapp/org.User.Early/x86_64/stable\tUser Early\n"
     )
+    INSTALLS = {"--user": "org.User.App\tstable\t1\norg.User.Early\tstable\t1\n"}
 
     def test_one_failing_remote_ls_does_not_abort(self):
-        # r1 times out, r2 returns an update. The whole run must not abort.
+        # r1 times out, r2 returns a newer version. The whole run must not abort.
         capture = FakeCapture(
             installed=self.INSTALLED,
+            installs=dict(self.INSTALLS),
             remotes={"--user": "r1\tgs,bo\nr2\tgs,bo\n"},
             updates={
                 ("--user", "r1"): subprocess.TimeoutExpired("flatpak remote-ls", 90),
-                ("--user", "r2"): "app/org.User.App/x86_64/stable\n",
+                ("--user", "r2"): "org.User.App\tstable\t2\n",
             },
         )
         warnings = []
@@ -171,6 +185,7 @@ class RemoteFailureTests(EnumerateFlatpakGuardTests):
         # Two failing remotes -> two errors joined by "; " and raised.
         capture = FakeCapture(
             installed=self.INSTALLED,
+            installs=dict(self.INSTALLS),
             remotes={"--user": "r1\tgs,bo\nr2\tgs,bo\n"},
             updates={
                 ("--user", "r1"): OSError("network down"),
@@ -193,8 +208,12 @@ class RemoteFailureTests(EnumerateFlatpakGuardTests):
                 "org.One.App\tsystem\tapp/org.One.App/x86_64/stable\tOne App\n"
                 "org.Two.App\tuser\tapp/org.Two.App/x86_64/stable\tTwo App\n"
             ),
+            installs={
+                "--system": "org.One.App\tstable\t1\n",
+                "--user": "org.Two.App\tstable\t1\n",
+            },
             remotes={"--user": "r2\tgs,bo\n"},
-            updates={("--user", "r2"): "app/org.Two.App/x86_64/stable\n"},
+            updates={("--user", "r2"): "org.Two.App\tstable\t2\n"},
             remote_errors={"--system": RuntimeError("cannot list remotes")},
         )
         warnings = []
@@ -205,20 +224,28 @@ class RemoteFailureTests(EnumerateFlatpakGuardTests):
 
 class RefMatchAndSortTests(EnumerateFlatpakGuardTests):
     def test_prefixes_stripped_and_output_sorted_by_display(self):
-        # Mixed-case display names to prove case-insensitive sorting; a
-        # runtime ref to prove the runtime/ prefix is stripped on both sides.
+        # Mixed-case display names to prove case-insensitive sorting; a runtime
+        # row to prove a runtime is offered through its branch, with its ref
+        # kept as listed.
         capture = FakeCapture(
             installed=(
                 "org.Zeta.App\tsystem\tapp/org.Zeta.App/x86_64/stable\tzeta\n"
                 "org.Alpha.App\tsystem\tapp/org.Alpha.App/x86_64/stable\tAlpha\n"
                 "org.gnome.Platform\tsystem\truntime/org.gnome.Platform/x86_64/47\tnames not used here\n"
             ),
+            installs={
+                "--system": (
+                    "org.Zeta.App\tstable\t1\n"
+                    "org.Alpha.App\tstable\t1\n"
+                    "org.gnome.Platform\t47\t46\n"
+                )
+            },
             remotes={"--system": "flathub\tgs,bo\n"},
             updates={
                 ("--system", "flathub"): (
-                    "app/org.Zeta.App/x86_64/stable\n"
-                    "app/org.Alpha.App/x86_64/stable\n"
-                    "runtime/org.gnome.Platform/x86_64/47\n"
+                    "org.Zeta.App\tstable\t2\n"
+                    "org.Alpha.App\tstable\t2\n"
+                    "org.gnome.Platform\t47\t47\n"
                 )
             },
         )
@@ -227,7 +254,8 @@ class RefMatchAndSortTests(EnumerateFlatpakGuardTests):
             [item["display"] for item in items],
             ["Alpha", "names not used here", "zeta"],
         )
-        # The runtime match only works because both refs dropped "runtime/".
+        # The runtime is offered because the remote carries a newer version of
+        # the same application and branch (47).
         self.assertIn("org.gnome.Platform", [item["name"] for item in items])
         platform = next(i for i in items if i["name"] == "org.gnome.Platform")
         self.assertEqual(platform["ref"], "runtime/org.gnome.Platform/x86_64/47")

@@ -6,9 +6,10 @@ whole theming surface of the app: a user-facing Spaced app takes its colours
 from the desktop theme, so the CSS classes these helpers set are what the
 theme sees. A word-boundary grep over tests/ showed zero refs for all three
 names before this file, so nothing pinned their contract. These cases are
-offline: widgets are constructed but never shown or run, and the module's
-gi.require_version("Gtk", "3.0") imports run headless on this machine
-(exactly how tests/test_spaced_update.py already loads the module).
+offline: widgets are constructed but never shown or run. Constructing a
+widget needs a display connection (headless, GtkStyleContext creation
+aborts), so the classes carry the same GTK display guard as
+tests/test_update_reliability.py:424 and run under the gate's xvfb-run.
 """
 import importlib.util
 from pathlib import Path
@@ -26,6 +27,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
 
+@unittest.skipUnless(Gtk.init_check()[0], "GTK display required")
 class AddStyleTests(unittest.TestCase):
     def test_returns_same_widget_and_adds_every_class(self):
         box = Gtk.Box()
@@ -36,6 +38,7 @@ class AddStyleTests(unittest.TestCase):
         self.assertIn("b", classes)
 
 
+@unittest.skipUnless(Gtk.init_check()[0], "GTK display required")
 class MakeLabelTests(unittest.TestCase):
     def test_label_is_left_aligned_unselected_and_unwrapped_by_default(self):
         label = MODULE.make_label()
@@ -58,6 +61,7 @@ class MakeLabelTests(unittest.TestCase):
         self.assertEqual(MODULE.make_label("hi").get_text(), "hi")
 
 
+@unittest.skipUnless(Gtk.init_check()[0], "GTK display required")
 class MakeScrollerTests(unittest.TestCase):
     def test_both_scrollbar_policies_are_automatic(self):
         policy = MODULE.make_scroller(Gtk.Box()).get_policy()
