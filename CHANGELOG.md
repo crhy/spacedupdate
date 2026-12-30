@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `docs/PRIVACY-THREAT-MODEL.md` for [#4](https://github.com/crhy/spacedupdate/issues/4):
+  the observer table (publisher, APT origins, Flatpak remote origins, future peers and
+  relays, the network itself, holders of a shared file) with the call site that reveals
+  each leak, the boundary the code verifies against the boundary no protocol can verify,
+  the leakage accepted today, and the consent, bandwidth, metadata and fallback controls
+  a peer transport must carry before it is enabled. The model is written; the updater's
+  behaviour is unchanged, and the implementation stays blocked behind this document.
+
+### Fixed
+
+- Authenticate once at the first privileged action and keep that credential for
+  the whole app run: later refresh/install/system-update calls reuse the cached
+  session through sudo -n instead of opening another polkit dialog, and closing
+  the window stops the keep-alive so the hold never outlives the app.
+- A Flatpak application installed from one remote is now offered when another
+  remote of the same installation carries a newer version, so apps installed
+  from a per-app remote such as `spacedbazaar-origin` no longer report themselves
+  as current while the shared `spaced-github` remote carries a newer build.
+- Updates are chosen by comparing the installed version against every enabled
+  remote's version per application and branch; equal or older builds are still
+  not offered, and unreachable remotes are still reported instead of silently
+  returning an empty list.
+
 ## 0.2.0 - 2026-09-07
 
 - Refresh APT before checks and report failed sources, including partial

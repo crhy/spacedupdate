@@ -228,6 +228,64 @@ class UpdateCancelled(RuntimeError):
     pass
 
 
+# A single privilege session for the whole app lifetime (issue #19). The first
+# privileged action authenticates once; every later action reuses the cached
+# credential through sudo -n and never opens another polkit dialog.
+AUTH_SESSION = {"authorised": False, "closing": False, "keepalive": None}
+
+
+def stop_privileged_keepalive():
+    process = AUTH_SESSION["keepalive"]
+    AUTH_SESSION["keepalive"] = None
+    AUTH_SESSION["authorised"] = False
+    if process is not None:
+        process.terminate()
+
+
+def _start_privileged_keepalive():
+    # Renew the cached sudo timestamp while this process lives, bounded to a
+    # day and to our own lifetime so credentials never outlive the app.
+    script = (
+        'end=$(( $(date +%s) + 86400 )); '
+        f'while kill -0 {os.getpid()} 2>/dev/null && [ "$(date +%s)" -lt "$end" ]; '
+        'do sudo -n true; sleep 60; done'
+    )
+    try:
+        AUTH_SESSION["keepalive"] = subprocess.Popen(
+            host(["sh", "-c", script]),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except OSError:
+        AUTH_SESSION["keepalive"] = None
+
+
+def _authorize_once():
+    # Exactly one authentication prompt for the whole run. A refusal or a
+    # cancelled dialog surfaces as the existing not-authorised outcome; later
+    # actions never re-prompt.
+    if AUTH_SESSION["closing"]:
+        raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
+    try:
+        run_capture(["pkexec", HELPER, "auth"], timeout=120)
+    except RuntimeError as error:
+        text = str(error)
+        if "status 126" in text or "cancel" in text.casefold():
+            raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
+        raise
+    AUTH_SESSION["authorised"] = True
+    _start_privileged_keepalive()
+
+
+def privileged(command, invoker):
+    # Route every privileged operation through the one privilege session:
+    # authenticate once on the first call, then sudo -n for the rest of the run.
+    if not AUTH_SESSION["authorised"]:
+        _authorize_once()
+    return invoker(["sudo", "-n", "--", HELPER] + list(command))
+
+
 def check_status(status):
     if status == 126:
         raise UpdateCancelled("Authentication was cancelled. The update did not complete.")
@@ -279,6 +337,71 @@ def flatpak_scope(scope):
     return f"--installation={scope}"
 
 
+def remote_versions(scope, remote):
+    """Ask one remote which version it carries for each application.
+
+    The remote is listed without Flatpak's own update filter on purpose: that
+    filter compares an installed ref only against the remote recorded as its
+    origin, so an application installed from a per-app remote is never reported
+    by the shared remote that carries the newer build.
+    """
+    output = run_capture(
+        [
+            "flatpak",
+            "remote-ls",
+            remote,
+            flatpak_scope(scope),
+            "--columns=application,branch,version",
+        ],
+        timeout=90,
+    )
+    versions = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        application, branch = parts[0].strip(), parts[1].strip()
+        version = parts[2].strip() if len(parts) > 2 else ""
+        if application and branch:
+            versions[(application, branch)] = version
+    return versions
+
+
+def installed_versions(scope):
+    """Read the version installed for each application and branch.
+
+    One listing per installation rather than one per application. The display
+    rows still come from enumerate_flatpak's single all-installations listing.
+    """
+    output = run_capture(
+        [
+            "flatpak",
+            "list",
+            "--all",
+            flatpak_scope(scope),
+            "--columns=application,branch,version",
+        ]
+    )
+    versions = {}
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        application, branch = parts[0].strip(), parts[1].strip()
+        version = parts[2].strip() if len(parts) > 2 else ""
+        if application and branch:
+            versions[(application, branch)] = version
+    return versions
+
+
+def ref_branch(ref):
+    # Installed refs read as app/<id>/<architecture>/<branch> (or runtime/...),
+    # and some listings drop the leading type, so the branch is the last
+    # component as long as the architecture is present.
+    parts = ref.strip().split("/")
+    return parts[-1] if len(parts) >= 3 else ""
+
+
 def enumerate_flatpak(warnings=None, stats=None):
     """List Flatpak updates.
 
@@ -297,9 +420,22 @@ def enumerate_flatpak(warnings=None, stats=None):
         ["flatpak", "list", "--all", "--columns=application,installation,ref,name"]
     )
     installed = [line.split("\t", 3) for line in listed.splitlines()]
-    update_refs = {row[1]: set() for row in installed if len(row) >= 3}
+    scopes = {row[1] for row in installed if len(row) >= 3}
     errors = []
-    for scope in update_refs:
+    # Flatpak's own update query is not used here: it matches an installed ref
+    # only against the remote recorded as that ref's origin, so an application
+    # installed from a per-app remote stays invisible to the shared remote that
+    # carries the newer build (issue #16). Compare versions instead, and let
+    # every enabled remote of the installation compete for every installed
+    # application and branch.
+    local_versions = {}
+    offered = {}
+    for scope in scopes:
+        try:
+            local_versions[scope] = installed_versions(scope)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            errors.append(f"{scope}: {error}")
+            continue
         try:
             remote_rows = run_capture(
                 ["flatpak", "remotes", flatpak_scope(scope), "--columns=name,options"]
@@ -318,32 +454,22 @@ def enumerate_flatpak(warnings=None, stats=None):
             if "disabled" not in options:
                 remotes.append(parts[0].strip())
 
+        newest = {}
         for remote in remotes:
             if stats is not None:
                 stats["remotes_total"] += 1
             try:
-                updates = run_capture(
-                    [
-                        "flatpak",
-                        "remote-ls",
-                        "--updates",
-                        "--all",
-                        flatpak_scope(scope),
-                        remote,
-                        "--columns=ref",
-                    ],
-                    timeout=90,
-                )
+                versions = remote_versions(scope, remote)
             except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                 errors.append(f"{scope}/{remote}: {error}")
                 if stats is not None:
                     stats["remotes_failed"] += 1
                 continue
-            for line in updates.splitlines():
-                ref = line.strip().split()[0] if line.strip() else ""
-                ref = ref.removeprefix("app/").removeprefix("runtime/")
-                if ref:
-                    update_refs[scope].add(ref)
+            for key, version in versions.items():
+                best = newest.get(key)
+                if best is None or version_key(version) > version_key(best):
+                    newest[key] = version
+        offered[scope] = newest
 
     if errors:
         if warnings is None:
@@ -355,7 +481,16 @@ def enumerate_flatpak(warnings=None, stats=None):
         if len(parts) < 3:
             continue
         app_id, scope, ref = parts[:3]
-        if ref.removeprefix("app/").removeprefix("runtime/") not in update_refs[scope]:
+        branch = ref_branch(ref)
+        if not branch:
+            continue
+        current = local_versions.get(scope, {}).get((app_id, branch), "")
+        wanted = offered.get(scope, {}).get((app_id, branch), "")
+        # Offer the update only when a remote of that installation carries the
+        # same application and branch with a strictly newer version. An equal
+        # or older build is not an update, and neither side can be trusted when
+        # it cannot name a version.
+        if not current or not wanted or version_key(wanted) <= version_key(current):
             continue
         items.append(
             {
@@ -590,7 +725,7 @@ class App(Gtk.Window):
         self.os_tab = OsUpdateTab(self)
         self.tabs.add_titled(self.os_tab, "os", "OS Release")
 
-        self.connect("destroy", Gtk.main_quit)
+        self.connect("destroy", self._on_destroy)
         self.connect("delete-event", self._on_close)
 
     def _build_updates_page(self):
@@ -790,7 +925,17 @@ class App(Gtk.Window):
             self.os_tab.message.set_text(
                 "Wait for the update operation to finish before closing Spaced Update."
             )
+        else:
+            # The privilege session ends with the window: stop renewing the
+            # cached credential before the app quits.
+            AUTH_SESSION["closing"] = True
+            stop_privileged_keepalive()
         return self._busy
+
+    def _on_destroy(self, *_):
+        AUTH_SESSION["closing"] = True
+        stop_privileged_keepalive()
+        Gtk.main_quit()
 
     def do_check(self, *_):
         if self._busy:
@@ -830,7 +975,8 @@ class App(Gtk.Window):
         try:
             # A successful check must use freshly fetched indexes; an offline
             # APT update must not fall back to stale lists and claim success.
-            run_capture(["pkexec", HELPER, "apt-refresh"], timeout=300)
+            # The session authenticates once here; later actions reuse it.
+            privileged(["apt-refresh"], lambda command: run_capture(command, timeout=300))
             apt = enumerate_apt()
             apt_checked = True
         except Exception as error:
@@ -980,16 +1126,14 @@ class App(Gtk.Window):
                         self.logline,
                         f"Installing {len(values)} selected system package(s)",
                     )
-                    status = self.run_cmd(
-                        [
-                            "pkexec",
-                            HELPER,
-                            "apt-install",
-                        ]
-                        + values,
-                        self.logline,
-                        self.setstep,
-                        (start, end),
+                    status = privileged(
+                        ["apt-install"] + values,
+                        lambda command: self.run_cmd(
+                            command,
+                            self.logline,
+                            self.setstep,
+                            (start, end),
+                        ),
                     )
                 elif kind == "user":
                     GLib.idle_add(
@@ -999,17 +1143,14 @@ class App(Gtk.Window):
                     if not status:
                         GLib.idle_add(self.setstep, end, "Flatpak applications updated")
                 else:
-                    status = self.run_cmd(
-                        [
-                            "pkexec",
-                            HELPER,
-                            "flatpak-update",
-                            flatpak_scope(kind),
-                        ]
-                        + values,
-                        self.logline,
-                        self.setstep,
-                        (start, end),
+                    status = privileged(
+                        ["flatpak-update", flatpak_scope(kind)] + values,
+                        lambda command: self.run_cmd(
+                            command,
+                            self.logline,
+                            self.setstep,
+                            (start, end),
+                        ),
                     )
                 check_status(status)
 
@@ -1091,11 +1232,14 @@ class App(Gtk.Window):
         tab = self.os_tab
         try:
             self._update_warnings = []
-            status = self.run_cmd(
-                ["pkexec", HELPER],
-                tab.logline,
-                tab.setstep,
-                (0, 85),
+            status = privileged(
+                [],
+                lambda command: self.run_cmd(
+                    command,
+                    tab.logline,
+                    tab.setstep,
+                    (0, 85),
+                ),
             )
             check_status(status)
             if flatpak_available():

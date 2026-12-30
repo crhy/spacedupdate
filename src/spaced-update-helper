@@ -15,6 +15,14 @@ trap update_failed ERR
 MODE=${1:-all}
 if [ "$#" -gt 0 ]; then shift; fi
 case "$MODE" in
+  auth)
+    # Privilege-check probe only: pkexec ran us as root, so one credential is
+    # already in hand. Prime the cached sudo timestamp once for the invoking
+    # user here so every later sudo -n call runs without another prompt.
+    if [ -n "${PKEXEC_UID:-}" ]; then
+      sudo -u "$PKEXEC_UID" sudo -vk 2>/dev/null || true
+    fi
+    exit 0 ;;
   apt-refresh|all) [ "$#" -eq 0 ] || { log 'Unexpected update arguments.'; exit 2; } ;;
   apt-install)
     [ "$#" -gt 0 ] || { log 'No APT packages were selected.'; exit 2; }
